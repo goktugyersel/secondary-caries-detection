@@ -42,7 +42,7 @@ secondary-caries-detection/
 ## Installation
 
 ```bash
-git clone https://github.com/<your-username>/secondary-caries-detection.git
+git clone https://github.com/goktugyersel/secondary-caries-detection.git
 cd secondary-caries-detection
 pip install -r requirements.txt
 ```
