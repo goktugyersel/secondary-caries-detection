@@ -1,0 +1,26 @@
+# ============================================================================
+# Dataset Configuration for Secondary Caries Detection
+# ============================================================================
+# Update the paths below to point to your actual dataset directories.
+# Labels should be in YOLO format: class_idx cx cy w h (normalised)
+# ============================================================================
+
+# Dataset root directory
+path: /path/to/dataset
+
+# Subdirectories (relative to path)
+train: images/train
+val: images/val
+test: images/test
+
+# Class names (6 classes as defined in the study)
+names:
+  0: healthy_teeth
+  1: primary_caries
+  2: secondary_caries
+  3: prosthetic_dental_crown
+  4: implant
+  5: fractured_teeth
+
+# Number of classes
+nc: 6

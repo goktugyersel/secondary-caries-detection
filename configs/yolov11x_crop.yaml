@@ -1,0 +1,61 @@
+# ============================================================================
+# YOLOv11x-Crop Training Configuration
+# ============================================================================
+# This configuration file reproduces the training setup described in:
+#   "Design and Performance Analysis of Deep Learning Models for the
+#    Preliminary Detection of Secondary Caries on Panoramic Radiographs"
+#
+# Usage:
+#   yolo detect train cfg=configs/yolov11x_crop.yaml
+#   OR via Python:
+#   from ultralytics import YOLO
+#   model = YOLO("yolo11x.pt")
+#   model.train(**config)
+# ============================================================================
+
+# --- Model ---
+model: yolo11x.pt      # Pretrained YOLOv11x weights
+
+# --- Data ---
+# data: path/to/dataset.yaml   # Update with your dataset YAML path
+imgsz: 640                      # Input image size (640x640x3)
+batch: 16                       # Batch size
+
+# --- Training ---
+epochs: 2000                    # Maximum epochs (early stopping will halt earlier)
+patience: 200                   # Early stopping patience
+optimizer: auto                 # Optimizer selection
+lr0: 0.01                       # Initial learning rate
+lrf: 0.01                       # Final learning rate factor
+momentum: 0.937
+weight_decay: 0.0005
+warmup_epochs: 3.0
+warmup_momentum: 0.8
+warmup_bias_lr: 0.1
+
+# --- Data Augmentation (Standard + as in Table 2) ---
+hsv_h: 0.015                   # HSV hue shift
+hsv_s: 0.7                     # HSV saturation shift
+hsv_v: 0.4                     # HSV value shift
+degrees: 0.0                   # Rotation
+translate: 0.1                  # Translation
+scale: 0.5                     # Scaling
+shear: 0.0                     # Shearing
+perspective: 0.0                # Perspective transformation
+flipud: 0.0                    # Vertical flip
+fliplr: 0.5                    # Horizontal flip
+bgr: 0.0                       # Color space permutation
+mosaic: 1.0                    # Mosaic augmentation
+mixup: 0.0                     # MixUp augmentation
+erasing: 0.4                   # Random erasing
+crop_fraction: 1.0              # Random cropping fraction
+
+# --- Device ---
+device: 0                       # GPU device (adjust as needed)
+
+# --- Saving ---
+save: true
+save_period: -1                 # Save every N epochs (-1 = best only)
+project: runs/detect
+name: yolov11x_crop
+exist_ok: false

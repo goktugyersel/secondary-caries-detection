@@ -1,0 +1,10 @@
+# Core dependencies
+numpy>=1.21.0
+opencv-python>=4.5.0
+
+# YOLO training and inference (optional, needed for training/export)
+ultralytics>=8.0.0
+torch>=1.10.0
+
+# Monitoring (optional)
+# comet_ml
