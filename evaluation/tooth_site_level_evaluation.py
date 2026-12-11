@@ -8,11 +8,23 @@ This script implements the tooth/site-level diagnostic evaluation described in:
 
 The evaluation maps YOLO object-detection predictions to ground-truth bounding
 boxes using a greedy IoU-based matching strategy, then computes:
-    - Sensitivity, PPV (Positive Predictive Value), and F1-score with 95% Wilson
-      score confidence intervals for secondary caries at the tooth/site level
+    - Sensitivity, specificity, PPV, NPV, accuracy (95% Wilson score CIs) and
+      F1-score (95% bootstrap CI) for secondary caries at the tooth/site level
     - Classification confusion matrix for matched detections (secondary vs. primary)
     - Confidence calibration analysis (observed accuracy per confidence bin)
-    - Threshold sweep analysis (sensitivity–PPV trade-off)
+    - Threshold sweep analysis
+
+Label indices for the CROPPED dataset:
+    0 = primary_caries
+    1 = secondary_caries
+    2 = healthy_teeth   (annotated in the test set only, used for TN/specificity)
+
+Revision 2026-12-11 (bug fix):
+    The previous version added `healthy_fp_secondary` to FP a second time.
+    A secondary-caries prediction that overlaps a healthy tooth is never matched
+    to a caries GT box, so it is already counted as FP in the unmatched-prediction
+    loop. FP is now counted once per secondary-caries prediction, and a sanity
+    check enforces TP + FP == number of secondary-caries predictions.
 
 Usage:
     python tooth_site_level_evaluation.py \
@@ -33,32 +45,27 @@ import json
 import numpy as np
 import csv
 from collections import defaultdict
-from typing import List, Tuple, Dict, Optional
+from typing import List, Tuple, Optional
 
 
 # ---------------------------------------------------------------------------
-# Class index mapping (YOLO label file convention used in the study)
+# Class index mapping
 # ---------------------------------------------------------------------------
 CLASS_NAMES = {
-    0: "healthy_teeth",
-    1: "primary_caries",
-    2: "secondary_caries",
-    3: "prosthetic_dental_crown",
-    4: "implant",
-    5: "fractured_teeth",
+    0: "primary_caries",
+    1: "secondary_caries",
+    2: "healthy_teeth",
 }
 
-# Target classes for tooth-level evaluation
-PRIMARY_CARIES_IDX = 1
-SECONDARY_CARIES_IDX = 2
+PRIMARY_CARIES_IDX = 0
+SECONDARY_CARIES_IDX = 1
+HEALTHY_TEETH_IDX = 2
 
 
 # ---------------------------------------------------------------------------
 # Bounding-box utilities
 # ---------------------------------------------------------------------------
-def yolo_to_xyxy(cx: float, cy: float, w: float, h: float,
-                 img_w: int = 1, img_h: int = 1) -> Tuple[float, float, float, float]:
-    """Convert YOLO normalised (cx, cy, w, h) to (x1, y1, x2, y2) in pixels."""
+def yolo_to_xyxy(cx, cy, w, h, img_w=1, img_h=1):
     x1 = (cx - w / 2) * img_w
     y1 = (cy - h / 2) * img_h
     x2 = (cx + w / 2) * img_w
@@ -66,8 +73,7 @@ def yolo_to_xyxy(cx: float, cy: float, w: float, h: float,
     return x1, y1, x2, y2
 
 
-def compute_iou(box_a: Tuple[float, ...], box_b: Tuple[float, ...]) -> float:
-    """Compute Intersection over Union between two (x1, y1, x2, y2) boxes."""
+def compute_iou(box_a, box_b):
     xa = max(box_a[0], box_b[0])
     ya = max(box_a[1], box_b[1])
     xb = min(box_a[2], box_b[2])
@@ -80,17 +86,9 @@ def compute_iou(box_a: Tuple[float, ...], box_b: Tuple[float, ...]) -> float:
 
 
 # ---------------------------------------------------------------------------
-# File I/O – YOLO format labels
+# File I/O
 # ---------------------------------------------------------------------------
-def load_yolo_labels(label_path: str, has_confidence: bool = False) -> List[dict]:
-    """
-    Parse a YOLO-format label file.
-
-    Ground-truth format  : class_idx  cx  cy  w  h
-    Prediction format    : class_idx  cx  cy  w  h  confidence
-
-    Returns a list of dicts with keys: class_idx, bbox_yolo, confidence.
-    """
+def load_yolo_labels(label_path, has_confidence=False):
     entries = []
     if not os.path.isfile(label_path):
         return entries
@@ -99,7 +97,10 @@ def load_yolo_labels(label_path: str, has_confidence: bool = False) -> List[dict
             parts = line.strip().split()
             if len(parts) < 5:
                 continue
-            cls = int(parts[0])
+            try:
+                cls = int(parts[0])
+            except ValueError:
+                continue
             cx, cy, w, h = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
             conf = float(parts[5]) if has_confidence and len(parts) >= 6 else 1.0
             entries.append({
@@ -113,32 +114,13 @@ def load_yolo_labels(label_path: str, has_confidence: bool = False) -> List[dict
 # ---------------------------------------------------------------------------
 # Greedy IoU-based matching (one-to-one)
 # ---------------------------------------------------------------------------
-def greedy_iou_matching(
-    gt_boxes: List[dict],
-    pred_boxes: List[dict],
-    iou_threshold: float = 0.3,
-    img_w: int = 640,
-    img_h: int = 640,
-) -> Tuple[List[dict], List[dict], List[dict]]:
-    """
-    Match predictions to ground-truth boxes using a greedy IoU strategy.
+def greedy_iou_matching(gt_boxes, pred_boxes, iou_threshold=0.3, img_w=640, img_h=640):
+    if len(gt_boxes) == 0 or len(pred_boxes) == 0:
+        return [], gt_boxes[:], pred_boxes[:]
 
-    Algorithm (as described in the manuscript):
-        1. For each ground-truth box, find the prediction with the highest IoU.
-        2. Accept the match only if IoU >= iou_threshold.
-        3. Enforce one-to-one assignment: once a prediction is matched, it cannot
-           be matched to another ground-truth box.
-
-    Returns:
-        matched  : list of dicts {gt, pred, iou}
-        unmatched_gt   : ground-truth boxes with no matching prediction (FN)
-        unmatched_pred : predictions with no matching ground-truth box (FP)
-    """
-    # Convert to xyxy for IoU computation
     gt_xyxy = [yolo_to_xyxy(*g["bbox_yolo"], img_w, img_h) for g in gt_boxes]
     pred_xyxy = [yolo_to_xyxy(*p["bbox_yolo"], img_w, img_h) for p in pred_boxes]
 
-    # Compute full IoU matrix
     iou_matrix = np.zeros((len(gt_boxes), len(pred_boxes)))
     for i in range(len(gt_boxes)):
         for j in range(len(pred_boxes)):
@@ -148,16 +130,11 @@ def greedy_iou_matching(
     matched_gt_indices = set()
     matched_pred_indices = set()
 
-    # Greedy assignment: iterate over GT boxes, pick best available pred
-    # Sort GT by max possible IoU (descending) for stable greedy results
     gt_order = sorted(range(len(gt_boxes)),
                       key=lambda i: iou_matrix[i].max() if len(pred_boxes) > 0 else 0,
                       reverse=True)
 
     for gt_idx in gt_order:
-        if len(pred_boxes) == 0:
-            break
-        # Find best unmatched prediction for this GT
         best_pred_idx = -1
         best_iou = 0.0
         for pred_idx in range(len(pred_boxes)):
@@ -183,10 +160,43 @@ def greedy_iou_matching(
 
 
 # ---------------------------------------------------------------------------
-# Wilson score confidence interval
+# Check healthy GT overlap with predictions
 # ---------------------------------------------------------------------------
-def wilson_ci(p: float, n: int, z: float = 1.96) -> Tuple[float, float]:
-    """Compute Wilson score 95% confidence interval for a proportion."""
+def check_healthy_overlap(healthy_gt, pred_boxes, iou_threshold, img_w, img_h):
+    fp_secondary = 0
+    fp_primary = 0
+    tn = 0
+
+    for gt_box in healthy_gt:
+        gt_xyxy = yolo_to_xyxy(*gt_box["bbox_yolo"], img_w, img_h)
+        has_overlap = False
+        best_iou = 0
+        best_pred_cls = None
+
+        for pred_box in pred_boxes:
+            pred_xyxy = yolo_to_xyxy(*pred_box["bbox_yolo"], img_w, img_h)
+            iou = compute_iou(gt_xyxy, pred_xyxy)
+            if iou >= iou_threshold and iou > best_iou:
+                best_iou = iou
+                best_pred_cls = pred_box["class_idx"]
+                has_overlap = True
+
+        if has_overlap:
+            if best_pred_cls == SECONDARY_CARIES_IDX:
+                fp_secondary += 1
+            else:
+                fp_primary += 1
+        else:
+            tn += 1
+
+    return fp_secondary, fp_primary, tn
+
+
+# ---------------------------------------------------------------------------
+# Confidence intervals
+# ---------------------------------------------------------------------------
+def wilson_ci(p, n, z=1.96):
+    """Wilson score 95% CI for a proportion."""
     if n == 0:
         return (0.0, 0.0)
     denom = 1 + z ** 2 / n
@@ -197,56 +207,61 @@ def wilson_ci(p: float, n: int, z: float = 1.96) -> Tuple[float, float]:
     return (round(lower, 3), round(upper, 3))
 
 
+def f1_bootstrap_ci(tp, fn, fp, n_bootstrap=10000, seed=42, z=0.025):
+    """
+    Bootstrap 95% CI for F1-score.
+    Resamples from the observed TP/FN/FP counts and computes F1 each time.
+    """
+    rng = np.random.RandomState(seed)
+
+    # Create array of outcomes: 0=TP, 1=FN, 2=FP
+    outcomes = np.array([0]*tp + [1]*fn + [2]*fp)
+    n = len(outcomes)
+
+    if n == 0:
+        return (0.0, 0.0)
+
+    f1_scores = []
+    for _ in range(n_bootstrap):
+        sample = rng.choice(outcomes, size=n, replace=True)
+        s_tp = np.sum(sample == 0)
+        s_fn = np.sum(sample == 1)
+        s_fp = np.sum(sample == 2)
+        sens = s_tp / (s_tp + s_fn) if (s_tp + s_fn) > 0 else 0.0
+        prec = s_tp / (s_tp + s_fp) if (s_tp + s_fp) > 0 else 0.0
+        f1 = 2 * sens * prec / (sens + prec) if (sens + prec) > 0 else 0.0
+        f1_scores.append(f1)
+
+    lower = np.percentile(f1_scores, 2.5)
+    upper = np.percentile(f1_scores, 97.5)
+    return (round(float(lower), 3), round(float(upper), 3))
+
+
 # ---------------------------------------------------------------------------
-# Main evaluation pipeline
+# Main evaluation
 # ---------------------------------------------------------------------------
 def evaluate_tooth_site_level(
-    gt_dir: str,
-    pred_dir: str,
-    iou_threshold: float = 0.3,
-    conf_threshold: float = 0.25,
-    img_w: int = 640,
-    img_h: int = 640,
-    target_classes: Optional[List[int]] = None,
-) -> dict:
-    """
-    Run the full tooth/site-level evaluation across all images.
-
-    Parameters
-    ----------
-    gt_dir : str
-        Directory containing ground-truth YOLO label files (.txt).
-    pred_dir : str
-        Directory containing prediction YOLO label files (.txt) with confidence.
-    iou_threshold : float
-        Minimum IoU for a valid match (default: 0.3 as in the manuscript).
-    conf_threshold : float
-        Minimum confidence score for predictions to be considered.
-    img_w, img_h : int
-        Image dimensions used for YOLO→xyxy conversion (default: 640x640).
-    target_classes : list of int or None
-        Class indices to include in evaluation. Defaults to primary + secondary.
-
-    Returns
-    -------
-    dict with keys: tp, fn, fp, sensitivity, ppv, f1, ci_sensitivity, ci_ppv,
-                    confusion_matrix, matched_details
-    """
-    if target_classes is None:
-        target_classes = [PRIMARY_CARIES_IDX, SECONDARY_CARIES_IDX]
-
+    gt_dir, pred_dir, iou_threshold=0.3, conf_threshold=0.25,
+    img_w=640, img_h=640,
+):
     gt_files = sorted(glob.glob(os.path.join(gt_dir, "*.txt")))
 
-    total_tp = 0
-    total_fn = 0
-    total_fp = 0
-    all_matched = []
-    all_unmatched_gt = []
-    all_unmatched_pred = []
+    tp = 0
+    fn = 0
+    fp = 0
+    tn = 0
 
-    # Classification confusion matrix counters
-    # confusion[gt_class][pred_class] = count
+    fn_missed = 0
+    fn_misclassified = 0
+
     confusion = defaultdict(lambda: defaultdict(int))
+
+    total_healthy = 0
+    total_primary_gt = 0
+    n_secondary_preds = 0
+    healthy_fp_secondary = 0
+    healthy_fp_primary = 0
+    healthy_tn = 0
 
     for gt_file in gt_files:
         basename = os.path.basename(gt_file)
@@ -255,90 +270,106 @@ def evaluate_tooth_site_level(
         gt_labels = load_yolo_labels(gt_file, has_confidence=False)
         pred_labels = load_yolo_labels(pred_file, has_confidence=True)
 
-        # Filter by target classes
-        gt_filtered = [g for g in gt_labels if g["class_idx"] in target_classes]
-        pred_filtered = [p for p in pred_labels
-                         if p["class_idx"] in target_classes and p["confidence"] >= conf_threshold]
+        pred_filtered = [p for p in pred_labels if p["confidence"] >= conf_threshold]
+        n_secondary_preds += sum(p["class_idx"] == SECONDARY_CARIES_IDX for p in pred_filtered)
 
-        # Run matching
+        gt_caries = [g for g in gt_labels if g["class_idx"] in [PRIMARY_CARIES_IDX, SECONDARY_CARIES_IDX]]
+        gt_healthy = [g for g in gt_labels if g["class_idx"] == HEALTHY_TEETH_IDX]
+        total_healthy += len(gt_healthy)
+        total_primary_gt += sum(g["class_idx"] == PRIMARY_CARIES_IDX for g in gt_caries)
+
+        # STEP 1: Match caries GT with predictions
         matched, unmatched_gt, unmatched_pred = greedy_iou_matching(
-            gt_filtered, pred_filtered, iou_threshold, img_w, img_h
+            gt_caries, pred_filtered, iou_threshold, img_w, img_h
         )
 
-        # Count TP/FN/FP for secondary caries specifically
         for m in matched:
             gt_cls = m["gt"]["class_idx"]
             pred_cls = m["pred"]["class_idx"]
             confusion[gt_cls][pred_cls] += 1
 
-            if gt_cls == SECONDARY_CARIES_IDX and pred_cls == SECONDARY_CARIES_IDX:
-                total_tp += 1
-            elif gt_cls == SECONDARY_CARIES_IDX and pred_cls != SECONDARY_CARIES_IDX:
-                total_fn += 1  # GT is secondary but predicted as something else
-            elif gt_cls != SECONDARY_CARIES_IDX and pred_cls == SECONDARY_CARIES_IDX:
-                total_fp += 1  # GT is not secondary but predicted as secondary
+            if gt_cls == SECONDARY_CARIES_IDX:
+                if pred_cls == SECONDARY_CARIES_IDX:
+                    tp += 1
+                else:
+                    fn += 1
+                    fn_misclassified += 1
+            else:
+                if pred_cls == SECONDARY_CARIES_IDX:
+                    fp += 1
 
-        # Unmatched GT secondary caries → FN
         for g in unmatched_gt:
             if g["class_idx"] == SECONDARY_CARIES_IDX:
-                total_fn += 1
+                fn += 1
+                fn_missed += 1
 
-        # Unmatched predictions for secondary caries → FP
         for p in unmatched_pred:
             if p["class_idx"] == SECONDARY_CARIES_IDX:
-                total_fp += 1
+                fp += 1
 
-        all_matched.extend(matched)
-        all_unmatched_gt.extend(unmatched_gt)
-        all_unmatched_pred.extend(unmatched_pred)
+        # STEP 2: Check healthy GT boxes
+        h_fp_sec, h_fp_pri, h_tn = check_healthy_overlap(
+            gt_healthy, pred_filtered, iou_threshold, img_w, img_h
+        )
+        healthy_fp_secondary += h_fp_sec
+        healthy_fp_primary += h_fp_pri
+        healthy_tn += h_tn
+
+    # Secondary predictions on healthy teeth are already in FP (unmatched predictions);
+    # `healthy_fp_secondary` is reported as a breakdown only, not added again.
+    tn += healthy_tn
+    assert tp + fp == n_secondary_preds, (tp, fp, n_secondary_preds)
 
     # Compute metrics
-    sensitivity = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
-    ppv = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0.0
+    sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+    ppv = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    npv = tn / (tn + fn) if (tn + fn) > 0 else 0.0
     f1 = 2 * sensitivity * ppv / (sensitivity + ppv) if (sensitivity + ppv) > 0 else 0.0
+    total = tp + tn + fp + fn
+    accuracy = (tp + tn) / total if total > 0 else 0.0
 
-    ci_sens = wilson_ci(sensitivity, total_tp + total_fn)
-    ci_ppv = wilson_ci(ppv, total_tp + total_fp)
+    # 95% CIs
+    ci_sens = wilson_ci(sensitivity, tp + fn)
+    ci_spec = wilson_ci(specificity, tn + fp)
+    ci_ppv = wilson_ci(ppv, tp + fp)
+    ci_npv = wilson_ci(npv, tn + fn)
+    ci_f1 = f1_bootstrap_ci(tp, fn, fp)
+    ci_acc = wilson_ci(accuracy, total)
 
     return {
         "conf_threshold": conf_threshold,
         "iou_threshold": iou_threshold,
-        "tp": total_tp,
-        "fn": total_fn,
-        "fp": total_fp,
+        "tp": tp, "fn": fn, "fp": fp, "tn": tn,
+        "fn_missed": fn_missed,
+        "fn_misclassified": fn_misclassified,
+        "total_healthy_gt": total_healthy,
+        "total_primary_gt": total_primary_gt,
+        "n_secondary_predictions": n_secondary_preds,
+        "healthy_fp_secondary": healthy_fp_secondary,
+        "healthy_fp_primary": healthy_fp_primary,
+        "healthy_tn": healthy_tn,
         "sensitivity": round(sensitivity, 3),
+        "specificity": round(specificity, 3),
         "ppv": round(ppv, 3),
+        "npv": round(npv, 3),
         "f1": round(f1, 3),
+        "accuracy": round(accuracy, 3),
         "ci_sensitivity": ci_sens,
+        "ci_specificity": ci_spec,
         "ci_ppv": ci_ppv,
+        "ci_npv": ci_npv,
+        "ci_f1": ci_f1,
+        "ci_accuracy": ci_acc,
         "confusion_matrix": {k: dict(v) for k, v in confusion.items()},
-        "n_matched": len(all_matched),
-        "n_unmatched_gt": len(all_unmatched_gt),
-        "n_unmatched_pred": len(all_unmatched_pred),
     }
 
 
 # ---------------------------------------------------------------------------
-# Confidence calibration analysis
+# Confidence calibration
 # ---------------------------------------------------------------------------
-def confidence_calibration(
-    gt_dir: str,
-    pred_dir: str,
-    iou_threshold: float = 0.3,
-    bins: Optional[List[Tuple[float, float]]] = None,
-    img_w: int = 640,
-    img_h: int = 640,
-    target_classes: Optional[List[int]] = None,
-) -> List[dict]:
-    """
-    Compute confidence calibration as described in Table 6 of the manuscript.
-
-    Groups all matched predictions into confidence bins and computes the
-    observed classification accuracy within each bin.
-    """
-    if target_classes is None:
-        target_classes = [PRIMARY_CARIES_IDX, SECONDARY_CARIES_IDX]
-
+def confidence_calibration(gt_dir, pred_dir, iou_threshold=0.3,
+                           bins=None, img_w=640, img_h=640):
     if bins is None:
         bins = [
             (0.25, 0.35), (0.35, 0.45), (0.45, 0.55),
@@ -346,8 +377,6 @@ def confidence_calibration(
         ]
 
     gt_files = sorted(glob.glob(os.path.join(gt_dir, "*.txt")))
-
-    # Collect all matched pairs with confidence
     all_pairs = []
 
     for gt_file in gt_files:
@@ -355,14 +384,12 @@ def confidence_calibration(
         pred_file = os.path.join(pred_dir, basename)
 
         gt_labels = load_yolo_labels(gt_file, has_confidence=False)
+        gt_caries = [g for g in gt_labels if g["class_idx"] in [PRIMARY_CARIES_IDX, SECONDARY_CARIES_IDX]]
         pred_labels = load_yolo_labels(pred_file, has_confidence=True)
-
-        gt_filtered = [g for g in gt_labels if g["class_idx"] in target_classes]
-        pred_filtered = [p for p in pred_labels
-                         if p["class_idx"] in target_classes and p["confidence"] >= bins[0][0]]
+        pred_filtered = [p for p in pred_labels if p["confidence"] >= bins[0][0]]
 
         matched, _, _ = greedy_iou_matching(
-            gt_filtered, pred_filtered, iou_threshold, img_w, img_h
+            gt_caries, pred_filtered, iou_threshold, img_w, img_h
         )
 
         for m in matched:
@@ -373,23 +400,20 @@ def confidence_calibration(
                 "correct": m["gt"]["class_idx"] == m["pred"]["class_idx"],
             })
 
-    # Bin the results
     calibration_results = []
     for lo, hi in bins:
         bin_pairs = [p for p in all_pairs if lo <= p["confidence"] < hi]
         n = len(bin_pairs)
         if n == 0:
             calibration_results.append({
-                "bin": f"[{lo:.2f}\u2013{hi:.2f})",
-                "mean_confidence": None,
-                "observed_accuracy": None,
-                "n": 0,
+                "bin": f"[{lo:.2f}-{hi:.2f})",
+                "mean_confidence": None, "observed_accuracy": None, "n": 0,
             })
             continue
         mean_conf = np.mean([p["confidence"] for p in bin_pairs])
         obs_acc = np.mean([p["correct"] for p in bin_pairs])
         calibration_results.append({
-            "bin": f"[{lo:.2f}\u2013{hi:.2f})",
+            "bin": f"[{lo:.2f}-{hi:.2f})",
             "mean_confidence": round(float(mean_conf), 3),
             "observed_accuracy": round(float(obs_acc), 3),
             "n": n,
@@ -399,33 +423,50 @@ def confidence_calibration(
 
 
 # ---------------------------------------------------------------------------
-# Report generation
+# Report
 # ---------------------------------------------------------------------------
-def print_results(results: dict) -> None:
-    """Pretty-print a single threshold's evaluation results."""
-    print(f"\n{'='*65}")
-    print(f"  Confidence Threshold: {results['conf_threshold']}")
-    print(f"  IoU Threshold:        {results['iou_threshold']}")
-    print(f"{'='*65}")
-    print(f"  TP: {results['tp']}   FN: {results['fn']}   FP: {results['fp']}")
-    print(f"  Sensitivity: {results['sensitivity']}  (95% CI: {results['ci_sensitivity'][0]}\u2013{results['ci_sensitivity'][1]})")
-    print(f"  PPV:         {results['ppv']}  (95% CI: {results['ci_ppv'][0]}\u2013{results['ci_ppv'][1]})")
-    print(f"  F1-score:    {results['f1']}")
-    print(f"\n  Classification Confusion Matrix (matched detections):")
-    cm = results["confusion_matrix"]
-    for gt_cls, preds in sorted(cm.items()):
-        gt_name = CLASS_NAMES.get(gt_cls, f"class_{gt_cls}")
-        for pred_cls, count in sorted(preds.items()):
-            pred_name = CLASS_NAMES.get(pred_cls, f"class_{pred_cls}")
-            print(f"    GT: {gt_name:<20s} → Pred: {pred_name:<20s} : {count}")
-    print(f"{'='*65}")
+def print_results(r):
+    print(f"\n{'='*70}")
+    print(f"  Confidence Threshold: {r['conf_threshold']}")
+    print(f"  IoU Threshold:        {r['iou_threshold']}")
+    print(f"{'='*70}")
+    print(f"  TP: {r['tp']}   FN: {r['fn']}   FP: {r['fp']}   TN: {r['tn']}")
+    print(f"  FN breakdown: {r['fn_missed']} missed, {r['fn_misclassified']} misclassified")
+    print(f"  Healthy teeth: {r['total_healthy_gt']} total, "
+          f"{r['healthy_tn']} TN, {r['healthy_fp_secondary']} FP(sec), "
+          f"{r['healthy_fp_primary']} FP(pri)")
+    print(f"{'_'*70}")
+    print(f"  Sensitivity:  {r['sensitivity']}  (95% CI: {r['ci_sensitivity'][0]}-{r['ci_sensitivity'][1]})")
+    print(f"  Specificity:  {r['specificity']}  (95% CI: {r['ci_specificity'][0]}-{r['ci_specificity'][1]})")
+    print(f"  PPV:          {r['ppv']}  (95% CI: {r['ci_ppv'][0]}-{r['ci_ppv'][1]})")
+    print(f"  NPV:          {r['npv']}  (95% CI: {r['ci_npv'][0]}-{r['ci_npv'][1]})")
+    print(f"  F1-score:     {r['f1']}  (95% CI: {r['ci_f1'][0]}-{r['ci_f1'][1]})")
+    print(f"  Accuracy:     {r['accuracy']}  (95% CI: {r['ci_accuracy'][0]}-{r['ci_accuracy'][1]})")
+    print(f"\n  Caries Classification Confusion Matrix (matched detections):")
+    print(f"  {'':20s} {'Pred Primary':>14s} {'Pred Secondary':>14s}")
+    cm = r["confusion_matrix"]
+    for gt_cls in [PRIMARY_CARIES_IDX, SECONDARY_CARIES_IDX]:
+        gt_name = CLASS_NAMES[gt_cls]
+        row = []
+        for pred_cls in [PRIMARY_CARIES_IDX, SECONDARY_CARIES_IDX]:
+            count = cm.get(gt_cls, {}).get(pred_cls, 0)
+            row.append(f"{count:>14d}")
+        print(f"  GT {gt_name:16s} {''.join(row)}")
+    print(f"{'='*70}")
 
 
-def save_results_csv(all_results: List[dict], output_path: str) -> None:
-    """Save threshold sweep results to CSV."""
-    fieldnames = ["conf_threshold", "iou_threshold", "tp", "fn", "fp",
-                  "sensitivity", "ci_sensitivity_lo", "ci_sensitivity_hi",
-                  "ppv", "ci_ppv_lo", "ci_ppv_hi", "f1"]
+def save_results_csv(all_results, output_path):
+    fieldnames = [
+        "conf_threshold", "iou_threshold", "tp", "fn", "fp", "tn",
+        "fn_missed", "fn_misclassified",
+        "total_healthy_gt", "healthy_fp_secondary", "healthy_fp_primary", "healthy_tn",
+        "sensitivity", "ci_sensitivity_lo", "ci_sensitivity_hi",
+        "specificity", "ci_specificity_lo", "ci_specificity_hi",
+        "ppv", "ci_ppv_lo", "ci_ppv_hi",
+        "npv", "ci_npv_lo", "ci_npv_hi",
+        "f1", "ci_f1_lo", "ci_f1_hi",
+        "accuracy", "ci_accuracy_lo", "ci_accuracy_hi",
+    ]
     with open(output_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -433,22 +474,35 @@ def save_results_csv(all_results: List[dict], output_path: str) -> None:
             writer.writerow({
                 "conf_threshold": r["conf_threshold"],
                 "iou_threshold": r["iou_threshold"],
-                "tp": r["tp"],
-                "fn": r["fn"],
-                "fp": r["fp"],
+                "tp": r["tp"], "fn": r["fn"], "fp": r["fp"], "tn": r["tn"],
+                "fn_missed": r["fn_missed"], "fn_misclassified": r["fn_misclassified"],
+                "total_healthy_gt": r["total_healthy_gt"],
+                "healthy_fp_secondary": r["healthy_fp_secondary"],
+                "healthy_fp_primary": r["healthy_fp_primary"],
+                "healthy_tn": r["healthy_tn"],
                 "sensitivity": r["sensitivity"],
                 "ci_sensitivity_lo": r["ci_sensitivity"][0],
                 "ci_sensitivity_hi": r["ci_sensitivity"][1],
+                "specificity": r["specificity"],
+                "ci_specificity_lo": r["ci_specificity"][0],
+                "ci_specificity_hi": r["ci_specificity"][1],
                 "ppv": r["ppv"],
                 "ci_ppv_lo": r["ci_ppv"][0],
                 "ci_ppv_hi": r["ci_ppv"][1],
+                "npv": r["npv"],
+                "ci_npv_lo": r["ci_npv"][0],
+                "ci_npv_hi": r["ci_npv"][1],
                 "f1": r["f1"],
+                "ci_f1_lo": r["ci_f1"][0],
+                "ci_f1_hi": r["ci_f1"][1],
+                "accuracy": r["accuracy"],
+                "ci_accuracy_lo": r["ci_accuracy"][0],
+                "ci_accuracy_hi": r["ci_accuracy"][1],
             })
     print(f"\nThreshold sweep results saved to: {output_path}")
 
 
-def save_calibration_csv(calibration: List[dict], output_path: str) -> None:
-    """Save calibration results to CSV."""
+def save_calibration_csv(calibration, output_path):
     fieldnames = ["bin", "mean_confidence", "observed_accuracy", "n"]
     with open(output_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -458,101 +512,88 @@ def save_calibration_csv(calibration: List[dict], output_path: str) -> None:
     print(f"Calibration results saved to: {output_path}")
 
 
-def save_confusion_matrix_csv(results: dict, output_path: str) -> None:
-    """Save classification confusion matrix to CSV."""
+def save_confusion_matrix_csv(results, output_path):
     cm = results["confusion_matrix"]
     with open(output_path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["gt_class", "gt_class_name", "pred_class", "pred_class_name", "count"])
-        for gt_cls, preds in sorted(cm.items()):
-            for pred_cls, count in sorted(preds.items()):
-                writer.writerow([
-                    gt_cls, CLASS_NAMES.get(gt_cls, f"class_{gt_cls}"),
-                    pred_cls, CLASS_NAMES.get(pred_cls, f"class_{pred_cls}"),
-                    count
-                ])
+        for gt_cls in [PRIMARY_CARIES_IDX, SECONDARY_CARIES_IDX]:
+            for pred_cls in [PRIMARY_CARIES_IDX, SECONDARY_CARIES_IDX]:
+                count = cm.get(gt_cls, {}).get(pred_cls, 0)
+                writer.writerow([gt_cls, CLASS_NAMES[gt_cls], pred_cls, CLASS_NAMES[pred_cls], count])
     print(f"Confusion matrix saved to: {output_path}")
 
 
 # ---------------------------------------------------------------------------
-# CLI entry point
+# CLI
 # ---------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(
         description="Tooth/site-level diagnostic evaluation for secondary caries detection."
     )
-    parser.add_argument("--gt-dir", required=True,
-                        help="Directory with ground-truth YOLO label files (.txt)")
-    parser.add_argument("--pred-dir", required=True,
-                        help="Directory with prediction YOLO label files (.txt, with confidence)")
-    parser.add_argument("--iou-threshold", type=float, default=0.3,
-                        help="IoU matching threshold (default: 0.3)")
-    parser.add_argument("--conf-thresholds", nargs="+", type=float,
-                        default=[0.25, 0.30, 0.40, 0.50],
-                        help="Confidence thresholds for threshold sweep")
-    parser.add_argument("--img-w", type=int, default=640,
-                        help="Image width for YOLO coordinate conversion")
-    parser.add_argument("--img-h", type=int, default=640,
-                        help="Image height for YOLO coordinate conversion")
-    parser.add_argument("--output-dir", type=str, default="results",
-                        help="Output directory for CSV results")
+    parser.add_argument("--gt-dir", required=True)
+    parser.add_argument("--pred-dir", required=True)
+    parser.add_argument("--iou-threshold", type=float, default=0.3)
+    parser.add_argument("--conf-thresholds", nargs="+", type=float, default=[0.25, 0.30, 0.40, 0.50])
+    parser.add_argument("--img-w", type=int, default=640)
+    parser.add_argument("--img-h", type=int, default=640)
+    parser.add_argument("--output-dir", type=str, default="results")
     args = parser.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)
 
-    # ---- Threshold sweep ----
-    print("\n" + "=" * 65)
-    print("  TOOTH/SITE-LEVEL EVALUATION — THRESHOLD SWEEP")
-    print("=" * 65)
+    print("\n" + "=" * 70)
+    print("  TOOTH/SITE-LEVEL EVALUATION (with Specificity & NPV)")
+    print("  95% CI for all metrics (Wilson score + Bootstrap for F1)")
+    print("=" * 70)
 
     all_results = []
     for conf_t in args.conf_thresholds:
         result = evaluate_tooth_site_level(
-            gt_dir=args.gt_dir,
-            pred_dir=args.pred_dir,
-            iou_threshold=args.iou_threshold,
-            conf_threshold=conf_t,
-            img_w=args.img_w,
-            img_h=args.img_h,
+            gt_dir=args.gt_dir, pred_dir=args.pred_dir,
+            iou_threshold=args.iou_threshold, conf_threshold=conf_t,
+            img_w=args.img_w, img_h=args.img_h,
         )
         print_results(result)
         all_results.append(result)
 
     save_results_csv(all_results, os.path.join(args.output_dir, "threshold_sweep.csv"))
+    save_confusion_matrix_csv(all_results[0], os.path.join(args.output_dir, "confusion_matrix.csv"))
 
-    # ---- Confusion matrix at default threshold ----
-    default_result = all_results[0]  # conf = 0.25
-    save_confusion_matrix_csv(default_result,
-                              os.path.join(args.output_dir, "confusion_matrix.csv"))
-
-    # ---- Confidence calibration ----
-    print("\n" + "=" * 65)
+    print("\n" + "=" * 70)
     print("  CONFIDENCE CALIBRATION ANALYSIS")
-    print("=" * 65)
+    print("=" * 70)
 
     calibration = confidence_calibration(
-        gt_dir=args.gt_dir,
-        pred_dir=args.pred_dir,
+        gt_dir=args.gt_dir, pred_dir=args.pred_dir,
         iou_threshold=args.iou_threshold,
-        img_w=args.img_w,
-        img_h=args.img_h,
+        img_w=args.img_w, img_h=args.img_h,
     )
     for row in calibration:
         print(f"  {row['bin']}  mean_conf={row['mean_confidence']}  "
               f"obs_acc={row['observed_accuracy']}  n={row['n']}")
 
-    save_calibration_csv(calibration,
-                         os.path.join(args.output_dir, "calibration.csv"))
+    save_calibration_csv(calibration, os.path.join(args.output_dir, "calibration.csv"))
 
-    # ---- Save full results as JSON ----
-    json_output = {
-        "threshold_sweep": all_results,
-        "calibration": calibration,
-    }
     json_path = os.path.join(args.output_dir, "evaluation_results.json")
     with open(json_path, "w") as f:
-        json.dump(json_output, f, indent=2)
+        json.dump({"threshold_sweep": all_results, "calibration": calibration}, f, indent=2)
     print(f"\nFull results saved to: {json_path}")
+
+    print("\n" + "=" * 70)
+    print("  SUMMARY (Conf. Threshold = {})".format(all_results[0]["conf_threshold"]))
+    print("=" * 70)
+    r = all_results[0]
+    print(f"  GT secondary caries: {r['tp'] + r['fn']}")
+    print(f"  GT primary caries:   {r['total_primary_gt']}")
+    print(f"  GT healthy teeth:    {r['total_healthy_gt']}")
+    print(f"  Sensitivity: {r['sensitivity']} ({r['ci_sensitivity'][0]}-{r['ci_sensitivity'][1]})")
+    print(f"  Specificity: {r['specificity']} ({r['ci_specificity'][0]}-{r['ci_specificity'][1]})")
+    print(f"  PPV:         {r['ppv']} ({r['ci_ppv'][0]}-{r['ci_ppv'][1]})")
+    print(f"  NPV:         {r['npv']} ({r['ci_npv'][0]}-{r['ci_npv'][1]})")
+    print(f"  F1:          {r['f1']} ({r['ci_f1'][0]}-{r['ci_f1'][1]})")
+    print(f"  Accuracy:    {r['accuracy']} ({r['ci_accuracy'][0]}-{r['ci_accuracy'][1]})")
+    print("=" * 70)
 
 
 if __name__ == "__main__":

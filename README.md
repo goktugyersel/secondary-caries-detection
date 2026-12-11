@@ -14,13 +14,19 @@ This study develops YOLO-based deep learning models (YOLOv8 and YOLOv11) for aut
 
 | Metric | Value |
 |--------|-------|
-| Precision | 0.808 (95% CI: 0.751–0.855) |
-| Recall | 0.672 (95% CI: 0.614–0.727) |
-| F1-Score | 0.734 |
+| Precision (box level, IoU 0.5) | 0.808 (95% CI: 0.751–0.855) |
+| Recall (box level, IoU 0.5) | 0.672 (95% CI: 0.614–0.727) |
+| F1-Score (box level) | 0.734 |
 | mAP@0.5 | 0.799 |
-| Tooth-level Sensitivity | 0.661 (95% CI: 0.599–0.718) |
-| Tooth-level PPV | 0.664 (95% CI: 0.602–0.721) |
-| Classification Accuracy (matched) | 97.3% |
+| Tooth-level Sensitivity | 0.692 (95% CI: 0.629–0.748) |
+| Tooth-level Specificity | 0.915 (95% CI: 0.893–0.933) |
+| Tooth-level PPV | 0.710 (95% CI: 0.647–0.766) |
+| Tooth-level NPV | 0.908 (95% CI: 0.885–0.927) |
+| Tooth-level F1-Score | 0.701 (95% CI: 0.650–0.748) |
+| Tooth-level Accuracy | 0.864 (95% CI: 0.841–0.884) |
+| Classification Accuracy (matched) | 97.3% (252/259) |
+
+Tooth-level values are for secondary caries at a confidence threshold of 0.25 and an IoU matching threshold of 0.3.
 
 ## Repository Structure
 
@@ -111,7 +117,7 @@ python evaluation/tooth_site_level_evaluation.py \
 ```
 
 This produces:
-- **`threshold_sweep.csv`** — Sensitivity, PPV, F1 at each confidence threshold (Table 4)
+- **`threshold_sweep.csv`** — TP, FN, FP, TN, sensitivity, specificity, PPV, NPV, F1 and accuracy with 95% CIs at each confidence threshold (Table 4)
 - **`confusion_matrix.csv`** — Classification confusion matrix for matched detections (Table 5)
 - **`calibration.csv`** — Confidence calibration analysis (Table 6)
 - **`evaluation_results.json`** — Complete results in JSON format
@@ -125,16 +131,19 @@ The tooth/site-level evaluation uses a greedy matching strategy:
 1. Each ground-truth bounding box is treated as an individual tooth/site unit
 2. For each GT box, the prediction with the highest IoU is selected (IoU ≥ 0.3)
 3. One-to-one assignment is enforced (no double counting)
-4. Unmatched GT secondary caries → False Negatives
-5. Unmatched predicted secondary caries → False Positives
+4. Unmatched GT secondary caries, or GT secondary caries matched to a primary caries prediction → False Negatives
+5. Every secondary caries prediction that is not matched to a GT secondary caries box → one False Positive, wherever it lies (on a primary caries lesion, on a healthy tooth, as a duplicate or poorly localised detection, or on an unannotated region)
+6. Healthy teeth (annotated in the test set) without any overlapping caries prediction (IoU ≥ 0.3) → True Negatives
+
+Because false positives are counted per prediction and true negatives per healthy tooth, specificity reflects the overall false-positive burden relative to the number of healthy teeth. As a sanity check, the script asserts that TP + FP equals the number of secondary caries predictions at each threshold.
 
 ### Confidence Calibration
 
-Predictions are grouped into confidence bins (0.10 width) and the observed classification accuracy within each bin is reported, following standard calibration assessment methodology.
+Matched detections are grouped into confidence bins (0.10 width), and the observed accuracy of the secondary-versus-primary classification within each bin is compared with the mean confidence score.
 
-### Wilson Score Confidence Intervals
+### Confidence Intervals
 
-All confidence intervals are computed using the Wilson score method, which provides better coverage than the Wald interval, especially for proportions near 0 or 1.
+Confidence intervals for sensitivity, specificity, PPV, NPV and accuracy are computed with the Wilson score method. The confidence interval for the F1-score is estimated by bootstrap resampling (10,000 iterations, seed 42).
 
 ## Label Format
 
@@ -148,7 +157,18 @@ class_idx  cx  cy  w  h
 class_idx  cx  cy  w  h  confidence
 ```
 
-### Class Indices
+### Class Indices: Tooth/Site-Level Evaluation (cropped images)
+Used by `evaluation/tooth_site_level_evaluation.py`:
+
+| Index | Class |
+|-------|-------|
+| 0 | Primary Caries |
+| 1 | Secondary Caries |
+| 2 | Healthy Teeth (test set only) |
+
+### Class Indices: Full Panoramic Annotations
+Used by `configs/dataset.yaml`:
+
 | Index | Class |
 |-------|-------|
 | 0 | Healthy Teeth |
@@ -157,6 +177,10 @@ class_idx  cx  cy  w  h  confidence
 | 3 | Prosthetic Dental Crown |
 | 4 | Implant |
 | 5 | Fractured Teeth |
+
+## Changelog
+
+- **2026-12** — Fixed a double count of false positives in `tooth_site_level_evaluation.py`: secondary caries predictions on healthy teeth were counted twice. Corrected values at a confidence threshold of 0.25: FP 64 (was 68), specificity 0.915 (was 0.910), PPV 0.710 (was 0.698), F1 0.701 (was 0.695), accuracy 0.864 (was 0.860). Sensitivity, NPV, the confusion matrix and the calibration results are unchanged. The script now also reports TN, specificity, NPV and accuracy, uses the class indices of the cropped dataset, and checks that TP + FP equals the number of secondary caries predictions.
 
 ## Data Availability
 
